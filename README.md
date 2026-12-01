@@ -6,7 +6,7 @@ This repository holds the search interface, the shared secret detector, a local 
 
 The v1 deploy is keyword-only (full-text) search. Install without the `[semantic]` extra. Meaning-based search can be turned on later by installing `.[semantic]` and reindexing. See [DEPLOY.md](DEPLOY.md).
 
-The design, tool contract, and implementation notes are in [SPEC.md](SPEC.md). Production deploy is in [DEPLOY.md](DEPLOY.md).
+The design, tool contract, and implementation notes are in [SPEC.md](SPEC.md). Production deploy is in [DEPLOY.md](DEPLOY.md). To find what runs on the VPS and where each file is, see [On the VPS](#on-the-vps).
 
 ## Install and run
 
@@ -125,5 +125,89 @@ claude mcp add --transport http vault-search "$VAULT_MCP_URL"
 In production, `tailscale serve` terminates TLS on the tailnet and forwards to nginx on loopback, which proxies to this app on loopback. Agents connect over HTTPS to `https://<vps>.<tailnet>.ts.net/vault/mcp` (placeholders only; never commit real names). The service is not on the public internet. Funnel stays off.
 
 Vault Keeper owns the code in this repository. Deploy by pulling a release and following [DEPLOY.md](DEPLOY.md). Architecture, access, masking, and the tool contract are in [SPEC.md](SPEC.md).
+
+## On the VPS
+
+[DEPLOY.md](DEPLOY.md) lists the install steps. This section describes the result: what runs, where each file is, and how to inspect it. Hostnames and addresses are placeholders.
+
+### Request path
+
+```text
+agent on the tailnet
+  │  HTTPS https://<vps>.<tailnet>.ts.net/vault/mcp
+  ▼
+tailscaled :443               TLS, tailnet only (tailscale serve)
+  │  HTTP
+  ▼
+nginx 127.0.0.1:8080          location /vault/mcp
+  │
+  ▼
+vault-search 127.0.0.1:8787   vault-search.service (MCP server)
+  │  reads
+  ▼
+SQLite index ◀── vault-search-sync.timer pulls the vault and reindexes every 10 minutes
+```
+
+Two systemd units do the work:
+
+- `vault-search.service` runs the MCP server (`python -m vault_search.mcp`). It is always on, binds to loopback, and cannot make outbound network calls.
+- `vault-search-sync.timer` starts `vault-search-sync.service` every 10 minutes. Each run does `git pull --ff-only` in the vault clone, then an incremental reindex (`python -m vault_search sync`).
+
+Both units run as the `vault-search` system user and read the same environment file.
+
+### Where things are
+
+```text
+/etc/
+├── systemd/system/
+│   ├── vault-search.service           # MCP server
+│   ├── vault-search-sync.service      # one sync run: pull, then reindex
+│   └── vault-search-sync.timer        # starts a sync run every 10 minutes
+├── vault-search/env                   # runtime config; real values, not committed
+└── nginx/sites-available/tailnet.conf # the /vault/mcp route; kept in a separate git, not this repo
+/var/lib/vault-search/                 # owned by the vault-search user
+├── app/                               # this repo at the deployed commit (detached HEAD), plus .venv/
+├── vault/                             # pull-only clone of the private vault
+├── index/                             # vault.db, the SQLite FTS5 index, plus WAL files
+└── ssh/                               # vault deploy key, ssh config, pinned GitHub host keys
+/var/log/vault-search/audit.jsonl      # one JSON line per tool call
+```
+
+The running code is in `/var/lib/vault-search/app/vault_search/`. It matches this repo at the deployed commit, so you can also read it on GitHub at that commit. The server entry point is `mcp.py` and the sync entry point is `sync.py`. The variables in the environment file are listed in [SPEC.md](SPEC.md#configuration).
+
+### Inspect the system
+
+```bash
+# Server status and logs
+systemctl status vault-search
+journalctl -u vault-search -n 50        # recent requests and errors
+journalctl -u vault-search -f           # follow live
+
+# Sync timer: last and next run, and the output of recent runs
+systemctl list-timers vault-search-sync.timer
+journalctl -u vault-search-sync -n 20   # each run logs "indexed N pages ..."
+
+# Unit files as systemd loaded them
+systemctl cat vault-search vault-search-sync.service vault-search-sync.timer
+
+# Deployed app commit, and the last vault commit pulled
+sudo -u vault-search git -C /var/lib/vault-search/app log --oneline -1
+sudo -u vault-search git -C /var/lib/vault-search/vault log --oneline -1
+
+# Recent tool calls
+sudo tail -n 20 /var/log/vault-search/audit.jsonl \
+  | jq -c '{ts, client_ip, agent_name_unverified, tool, result_count}'
+
+# Listening sockets: expect 127.0.0.1 only for 8787 and 8080
+ss -tlnp | grep -E ':(8787|8080)\b'
+
+# Restart the server, or run a sync now
+sudo systemctl restart vault-search
+sudo systemctl start vault-search-sync
+```
+
+Run `git` in `app/` and `vault/` as the `vault-search` user, as shown. Run as root, git refuses these checkouts with a "dubious ownership" error.
+
+The audit log records tool calls only. Requests that are not tool calls, and server errors, are in the journal.
 
 This project is licensed under the MIT License.
